@@ -1,0 +1,338 @@
+generator client { provider = "prisma-client-js" }
+datasource db { provider = "postgresql"; url = env("DATABASE_URL") }
+
+enum AccountStatus { REGISTERED PENDING_PAYMENT ACTIVE SUSPENDED DELETION_REQUESTED }
+enum AgeBand { UNDER_13 AGE_13_17 ADULT }
+enum ConsentStatus { NOT_REQUIRED PENDING GRANTED REVOKED }
+enum PaymentStatus { INITIATED PENDING SUCCESSFUL FAILED ABANDONED REFUNDED REVERSED UNDER_REVIEW }
+enum RewardStatus { PENDING ELIGIBLE APPROVED PAID REVERSED REJECTED }
+
+model User {
+  id            String        @id @default(uuid()) @db.Uuid
+  email         String        @unique
+  emailVerified DateTime?
+  passwordHash  String
+  status        AccountStatus @default(REGISTERED)
+  createdAt     DateTime      @default(now())
+  updatedAt     DateTime      @updatedAt
+  profile       Profile?
+  roles         UserRole[]
+  sessions      Session[]
+  consents      ConsentRecord[]
+  guardianConsent GuardianConsent?
+  membership    Membership?
+  payments      Payment[]
+  referralCode  ReferralCode?
+  attribution   ReferralAttribution? @relation("Referee")
+  referralsMade ReferralAttribution[] @relation("Referrer")
+  @@index([status])
+}
+
+model Profile {
+  userId     String   @id @db.Uuid
+  fullName   String
+  phone      String?
+  country    String   @default("KE")
+  county     String?
+  ageBand    AgeBand
+  educationLevel String?
+  school     String?
+  isPublic   Boolean  @default(false) // minors: private by default
+  acquisitionSource String? // school|whatsapp|tiktok|facebook|ambassador|direct
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model Role { id String @id @default(uuid()) @db.Uuid
+  name String @unique
+  permissions Permission[]
+  users UserRole[] }
+model Permission { id String @id @default(uuid()) @db.Uuid
+  key String @unique
+  roles Role[] }
+model UserRole {
+  userId String @db.Uuid
+  roleId String @db.Uuid
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role Role @relation(fields: [roleId], references: [id])
+  @@id([userId, roleId])
+}
+
+model Session {
+  id         String   @id @default(uuid()) @db.Uuid
+  userId     String   @db.Uuid
+  tokenHash  String   @unique   // SHA-256 of cookie token; raw token never stored
+  userAgent  String?
+  expiresAt  DateTime
+  revokedAt  DateTime?
+  createdAt  DateTime @default(now())
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  @@index([userId])
+}
+
+// Guardian consent is verified out-of-band (emailed single-use token); a checkbox is NOT consent.
+model GuardianConsent {
+  id            String  @id @default(uuid()) @db.Uuid
+  userId        String  @unique @db.Uuid
+  guardianEmail String
+  status        ConsentStatus @default(PENDING)
+  tokenHash     String  @unique
+  tokenExpires  DateTime
+  grantedAt     DateTime?
+  revokedAt     DateTime?
+  user          User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+model ConsentRecord {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @db.Uuid
+  purpose   String   // terms | privacy | email_notifications ...
+  version   String
+  grantedAt DateTime @default(now())
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  @@index([userId, purpose])
+}
+
+model MembershipPlan {
+  id String @id @default(uuid()) @db.Uuid
+  code String @unique
+  amountMinor Int      // KES in cents (10000 = KES 100)
+  currency String @default("KES")
+  memberships Membership[]
+}
+model Membership {
+  id          String   @id @default(uuid()) @db.Uuid
+  userId      String   @unique @db.Uuid   // one lifetime activation per user
+  planId      String   @db.Uuid
+  activatedAt DateTime
+  paymentId   String   @unique @db.Uuid   // exactly one payment activates it
+  user        User     @relation(fields: [userId], references: [id])
+  plan        MembershipPlan @relation(fields: [planId], references: [id])
+}
+
+model Payment {
+  id           String   @id @default(uuid()) @db.Uuid
+  userId       String   @db.Uuid
+  reference    String   @unique           // our reference sent to Paystack
+  providerRef  String?  @unique
+  amountMinor  Int
+  currency     String
+  status       PaymentStatus @default(INITIATED)
+  verifiedAt   DateTime?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  user         User     @relation(fields: [userId], references: [id])
+  events       PaymentEvent[]
+  reward       ReferralReward?
+  @@index([userId])
+  @@index([status])
+}
+model PaymentEvent {
+  id         String   @id @default(uuid()) @db.Uuid
+  paymentId  String?  @db.Uuid
+  providerEventId String @unique          // webhook replay/idempotency guard
+  type       String
+  payloadHash String
+  receivedAt DateTime @default(now())
+  payment    Payment? @relation(fields: [paymentId], references: [id])
+}
+
+model ReferralCode {
+  id String @id @default(uuid()) @db.Uuid
+  userId String @unique @db.Uuid
+  code String @unique
+  user User @relation(fields: [userId], references: [id])
+}
+model ReferralAttribution {
+  id         String @id @default(uuid()) @db.Uuid
+  refereeId  String @unique @db.Uuid     // only ONE direct referrer, single level
+  referrerId String @db.Uuid
+  createdAt  DateTime @default(now())
+  referee    User @relation("Referee", fields: [refereeId], references: [id])
+  referrer   User @relation("Referrer", fields: [referrerId], references: [id])
+}
+model ReferralReward {
+  id          String @id @default(uuid()) @db.Uuid
+  paymentId   String @unique @db.Uuid    // one reward per payment
+  referrerId  String @db.Uuid
+  amountMinor Int    @default(1000)      // KES 10; non-cash record, not withdrawable
+  status      RewardStatus @default(PENDING)
+  reviewedBy  String? @db.Uuid
+  updatedAt   DateTime @updatedAt
+  payment     Payment @relation(fields: [paymentId], references: [id])
+  @@index([status])
+}
+
+// Append-only; hash chain makes tampering detectable.
+model AuditLog {
+  id        BigInt   @id @default(autoincrement())
+  actorId   String?  @db.Uuid
+  action    String
+  entity    String
+  entityId  String
+  meta      Json?
+  prevHash  String?
+  hash      String
+  createdAt DateTime @default(now())
+  @@index([entity, entityId])
+}
+
+// ---- Content, opportunities, challenges, learning, community, events, notifications ----
+// User references below are plain uuid columns; foreign keys are added in prisma/migrations/0002_fks.sql.
+enum PublishStatus { DRAFT PUBLISHED UNPUBLISHED }
+enum OppStatus { DRAFT PENDING_VERIFICATION APPROVED PUBLISHED EXPIRED ARCHIVED }
+
+model ResourceCategory { id String @id @default(uuid()) @db.Uuid
+  name String @unique
+  slug String @unique
+  resources Resource[] }
+model Resource { id String @id @default(uuid()) @db.Uuid
+  categoryId String @db.Uuid
+  title String
+  description String
+  kind String                 // notes | quiz | pdf | video | article ...
+  status PublishStatus @default(DRAFT)
+  memberOnly Boolean @default(true)
+  downloadable Boolean @default(false)
+  licenceConfirmed Boolean @default(false)   // nothing unlicensed goes live
+  licenceNote String?
+  storageKey String?          // private object key, never a public URL
+  version Int @default(1)
+  authorId String @db.Uuid
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  category ResourceCategory @relation(fields: [categoryId], references: [id])
+  bookmarks ResourceBookmark[]
+  @@index([categoryId, status]) }
+model ResourceBookmark { userId String @db.Uuid
+  resourceId String @db.Uuid
+  resource Resource @relation(fields: [resourceId], references: [id], onDelete: Cascade)
+  @@id([userId, resourceId]) }
+
+model Opportunity { id String @id @default(uuid()) @db.Uuid
+  title String
+  description String
+  organiser String
+  category String
+  country String @default("KE")
+  location String?
+  eligibility String
+  minAge Int?
+  maxAge Int?
+  educationLevels String[]
+  deadline DateTime?
+  applicationUrl String?
+  sourceUrl String
+  costNote String @default("Free to apply unless stated")
+  sponsored Boolean @default(false)
+  status OppStatus @default(DRAFT)
+  authorId String @db.Uuid
+  verifiedBy String? @db.Uuid
+  lastVerifiedAt DateTime?
+  publishedAt DateTime?
+  editorNotes String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  bookmarks OpportunityBookmark[]
+  reports OpportunityReport[]
+  @@index([status, deadline])
+  @@index([country, category]) }
+model OpportunityBookmark { userId String @db.Uuid
+  opportunityId String @db.Uuid
+  opportunity Opportunity @relation(fields: [opportunityId], references: [id], onDelete: Cascade)
+  @@id([userId, opportunityId]) }
+model OpportunityReport { id String @id @default(uuid()) @db.Uuid
+  opportunityId String @db.Uuid
+  reporterId String @db.Uuid
+  reason String
+  createdAt DateTime @default(now())
+  opportunity Opportunity @relation(fields: [opportunityId], references: [id], onDelete: Cascade) }
+
+model Challenge { id String @id @default(uuid()) @db.Uuid
+  title String
+  rules String
+  startsAt DateTime
+  endsAt DateTime
+  memberOnly Boolean @default(true)
+  minAge Int?
+  maxAge Int?
+  budgetMinor Int @default(0)
+  rewardMinor Int @default(0)
+  maxWinners Int @default(0)
+  submissions ChallengeSubmission[]
+  rewards ChallengeRewardRecord[] }
+model ChallengeSubmission { id String @id @default(uuid()) @db.Uuid
+  challengeId String @db.Uuid
+  userId String @db.Uuid
+  body String
+  score Int?
+  createdAt DateTime @default(now())
+  challenge Challenge @relation(fields: [challengeId], references: [id])
+  @@unique([challengeId, userId]) }          // one submission per student, DB-enforced
+model ChallengeRewardRecord { id String @id @default(uuid()) @db.Uuid
+  challengeId String @db.Uuid
+  userId String @db.Uuid
+  amountMinor Int
+  status String @default("RESERVED")           // non-cash record; not withdrawable
+  approvedBy String? @db.Uuid
+  challenge Challenge @relation(fields: [challengeId], references: [id])
+  @@unique([challengeId, userId]) }
+
+model Course { id String @id @default(uuid()) @db.Uuid
+  title String
+  category String
+  status PublishStatus @default(DRAFT)
+  lessons Lesson[] }
+model Lesson { id String @id @default(uuid()) @db.Uuid
+  courseId String @db.Uuid
+  title String
+  position Int
+  required Boolean @default(true)
+  course Course @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  @@unique([courseId, position]) }
+model LessonProgress { userId String @db.Uuid
+  lessonId String @db.Uuid
+  completedAt DateTime @default(now())
+  @@id([userId, lessonId]) }
+model Certificate { id String @id @default(uuid()) @db.Uuid
+  userId String @db.Uuid
+  courseId String @db.Uuid
+  issuedAt DateTime @default(now())
+  @@unique([userId, courseId]) }
+
+model DiscussionGroup { id String @id @default(uuid()) @db.Uuid
+  name String
+  posts DiscussionPost[] }
+model DiscussionPost { id String @id @default(uuid()) @db.Uuid
+  groupId String @db.Uuid
+  authorId String @db.Uuid
+  body String
+  held Boolean @default(false)                  // held posts await a moderator
+  holdReasons String[]
+  createdAt DateTime @default(now())
+  group DiscussionGroup @relation(fields: [groupId], references: [id])
+  @@index([groupId, held, createdAt]) }
+model ContentReport { id String @id @default(uuid()) @db.Uuid
+  reporterId String @db.Uuid
+  targetType String
+  targetId String
+  reason String
+  resolvedAt DateTime?
+  createdAt DateTime @default(now()) }
+
+model Event { id String @id @default(uuid()) @db.Uuid
+  title String
+  startsAt DateTime
+  capacity Int
+  registrations EventRegistration[] }
+model EventRegistration { eventId String @db.Uuid
+  userId String @db.Uuid
+  event Event @relation(fields: [eventId], references: [id])
+  @@id([eventId, userId]) }
+
+model NotificationPref { userId String @id @db.Uuid
+  emailOpportunities Boolean @default(false)
+  emailDeadlines Boolean @default(false)
+  emailAnnouncements Boolean @default(false) }
+model Announcement { id String @id @default(uuid()) @db.Uuid
+  title String
+  body String
+  publishedAt DateTime? }
